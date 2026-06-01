@@ -1,0 +1,208 @@
+
+
+/* * Smart IV-Drip Monitoring System
+ * Designed for ESP32-S3 with 2kg Load Cell & 500ml Bag
+ */
+
+// --- BLYNK CONFIGURATION ---
+#define BLYNK_TEMPLATE_ID "TMPL32Lh6QqDl"
+#define BLYNK_TEMPLATE_NAME "SMART IV DRIP"
+#define BLYNK_AUTH_TOKEN "xn7HyJIYU6eI4uyJ8l-wilJqvAmR-8FD"
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+#include <Wire.h>
+#include <LiquidCrystal.h>
+#include <ESP32Servo.h>
+#include "HX711.h"
+
+// --- WIFI CREDENTIALS ---
+char ssid[] = "Wokwi-GUEST";
+char pass[] = "";
+
+// --- PIN DEFINITIONS ---
+#define HX711_DT_PIN      16
+#define HX711_SCK_PIN     17
+#define IR_SENSOR_PIN     4
+#define SERVO_PIN         18
+#define LED_GREEN         15
+#define LED_YELLOW        14
+#define LED_RED           12
+#define BUZZER_PIN        13
+
+#define LCD_RS 5
+#define LCD_EN 6
+#define LCD_D4 7
+#define LCD_D5 8
+#define LCD_D6 9
+#define LCD_D7 10
+// --- COMPONENT OBJECTS ---
+HX711 scale;
+LiquidCrystal lcd(LCD_RS, LCD_EN, LCD_D4, LCD_D5, LCD_D6, LCD_D7); 
+Servo clampServo;
+
+// --- GLOBAL VARIABLES ---
+volatile int dropCount = 0;
+volatile unsigned long lastDropTime=0;
+volatile unsigned long dropInterval=0;
+int dropsPerSecond = 0;
+unsigned long lastMillis = 0;
+
+int bagPercentage = 100;
+int targetDropsPerSec = 65; 
+int cutoffPercentage = 5;  
+int servoAngle = 0;       
+
+
+float emptyBagWeightGrams = 20.0;  
+float fullBagWeightGrams = 520.0;  
+
+
+float calibration_factor = 1200.0; 
+
+// --- INTERRUPT SERVICE ROUTINE FOR IR SENSOR ---
+void IRAM_ATTR detectDrop() {
+  unsigned long currentTime=millis();
+  if(currentTime - lastDropTime > 300){
+  dropInterval = currentTime - lastDropTime;
+  lastDropTime = currentTime;
+}
+}
+
+// --- BLYNK WRITE FUNCTIONS ---
+BLYNK_WRITE(V0) {
+  targetDropsPerSec = param.asInt(); 
+}
+
+BLYNK_WRITE(V1) {
+  cutoffPercentage = param.asInt(); 
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  pinMode(IR_SENSOR_PIN, INPUT_PULLUP);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_YELLOW, OUTPUT);
+  pinMode(LED_RED, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  attachInterrupt(IR_SENSOR_PIN, detectDrop, RISING);
+
+  clampServo.setPeriodHertz(50);
+  clampServo.attach(SERVO_PIN, 500, 2400);
+  clampServo.write(servoAngle); 
+
+  lcd.begin(16,2);
+  lcd.setCursor(0, 0);
+  lcd.print("Smart IV Drip");
+  lcd.setCursor(0, 1);
+  lcd.print("Connecting WiFi");
+
+  // Initialize HX711 Load Cell
+  scale.begin(HX711_DT_PIN, HX711_SCK_PIN);
+  scale.set_scale(calibration_factor); 
+   
+
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+  lcd.clear();
+}
+float currentWeightGrams;
+void loop() {
+  Blynk.run();
+  
+  if (millis() - lastMillis >= 1000) {
+    lastMillis = millis();
+    
+    // 1. Calculate Drops per Second
+    if(dropInterval > 0 && (millis() - lastDropTime) <5000){
+      dropsPerSecond = 60000/dropInterval;
+    }
+    else{
+    dropsPerSecond = 0; 
+    }
+    // 2. Calculate Bag Percentage from Load Cell
+    if (scale.is_ready()) {
+      currentWeightGrams = scale.get_units(1); 
+      bagPercentage = map((long)currentWeightGrams, (long)emptyBagWeightGrams, (long)fullBagWeightGrams, 0, 100);
+      bagPercentage = constrain(bagPercentage, 0, 100); // Prevents showing >100% or <0%
+    }
+    // 3. LED & Buzzer Logic
+    if (bagPercentage > 60) {
+      digitalWrite(LED_GREEN, HIGH);
+      digitalWrite(LED_YELLOW, LOW);
+      digitalWrite(LED_RED, LOW);
+      digitalWrite(BUZZER_PIN, LOW);
+    } 
+    else if (bagPercentage >= 15 && bagPercentage <= 60) {
+      digitalWrite(LED_GREEN, LOW);
+      digitalWrite(LED_YELLOW, HIGH);
+      digitalWrite(LED_RED, LOW);
+      digitalWrite(BUZZER_PIN, LOW);
+    } 
+    else { 
+      digitalWrite(LED_GREEN, LOW);
+      digitalWrite(LED_YELLOW, LOW);
+      digitalWrite(LED_RED, HIGH);
+      digitalWrite(BUZZER_PIN, HIGH); 
+    }
+
+    if(bagPercentage<cutoffPercentage)
+    {
+      servoAngle=180;
+      clampServo.write(servoAngle);
+      digitalWrite(BUZZER_PIN, HIGH);
+      Blynk.virtualWrite(V3, bagPercentage);
+      Blynk.virtualWrite(V4, servoAngle);  
+      Blynk.virtualWrite(V5, currentWeightGrams);
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Fluid: ");
+      lcd.print(bagPercentage);
+      lcd.print("%");
+    
+      lcd.setCursor(0, 1);
+      lcd.print("Rate: ");
+      lcd.print(dropsPerSecond);
+      lcd.print(" dr/min ");
+      while(true)
+      {
+        Blynk.run();
+        }
+    }
+
+    // 4. Servo Motor Adjustment Logic
+    
+      if (dropsPerSecond > targetDropsPerSec) {
+        servoAngle += 25; 
+        if (servoAngle > 180) servoAngle = 90;
+        clampServo.write(servoAngle);
+      } 
+      else if (dropsPerSecond < targetDropsPerSec) {
+        servoAngle -= 25; 
+        if (servoAngle < 0) servoAngle = 0;
+        clampServo.write(servoAngle);
+      }
+    
+
+    // 5. Update LCD Screen
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Fluid: ");
+    lcd.print(bagPercentage);
+    lcd.print("%");
+    
+    lcd.setCursor(0, 1);
+    lcd.print("Rate: ");
+    lcd.print(dropsPerSecond);
+    lcd.print(" dr/min ");
+
+    // 6. Send Data to Blynk App
+    Blynk.virtualWrite(V2, dropsPerSecond);
+    Blynk.virtualWrite(V3, bagPercentage);
+    Blynk.virtualWrite(V4, servoAngle);
+    Blynk.virtualWrite(V5, currentWeightGrams);
+  }
+}
